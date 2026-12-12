@@ -2,7 +2,7 @@
   "name": "dsh-honey-guard",
   "displayName": "DSH Honey Guard",
   "description": "Zero-Leak Honey-Token Guard for DeepSeek Harness — 出站把本地密钥替换为结构合法的蜜罐假值,还原走显式工具,日志与统计全程值安全。",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "author": "elegant01",
   "keywords": [
     "dsh-plugin",
@@ -59,7 +59,6 @@
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-ui-renderer",
-        "@deepseek-ai/dsh-client-ui-settings-plugins",
         "@deepseek-ai/dsh-client-locale"
       ],
       "external": [
@@ -70,9 +69,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1 <0.3.0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1 <0.4.0",
     "@deepseek-ai/schemastery": "^3.18.2",
     "react": "^18.2.0"
   },
@@ -82,7 +81,6 @@
     "@deepseek-ai/dsh-client-locale": "^0.2.1-rc.2",
     "@deepseek-ai/dsh-client-ui-primitives": "^0.2.1-rc.2",
     "@deepseek-ai/dsh-client-ui-renderer": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-settings-plugins": "^0.2.1-rc.2",
     "@deepseek-ai/dsh-client-ui-slots": "^0.2.1-rc.2",
     "@deepseek-ai/dsh-host-webserver": "^0.2.1-rc.2",
     "@deepseek-ai/dsh-llm": "0.2.0-rc.2",

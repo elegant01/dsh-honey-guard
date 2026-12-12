@@ -1,14 +1,19 @@
 /**
  * Browser half: the substitution log on the plugin's settings card.
  *
- * The rc.2 host mounts plugin config panes on `plugins.bundle.config` (keyed
- * by bundle package name). That slot is declared by the host at runtime — the
+ * The host mounts plugin config panes on `plugins.bundle.config` (keyed by
+ * bundle package name). That slot is declared by the host at runtime — the
  * published slots types don't carry it — so we augment SlotMap ourselves to
  * make the types match the real slot.
+ *
+ * `slots.inject` waits for the declaration: the owner page loads only when the
+ * user opens settings, so no client package edge to that page is needed (the
+ * 0.2.x owner package `dsh-client-ui-settings-plugins` was removed in 0.3.0
+ * in favor of `dsh-client-ui-plugin-manager`, and depending on either would
+ * break the other).
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
