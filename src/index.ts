@@ -52,7 +52,8 @@ import { sanitizeBlocks, sanitizeMessages, type SanitizeReport } from './outboun
 import { createTextRestorer, restoreBlocks, restoreMessages, restoreText } from './restore.ts'
 import { registerHoneyTools } from './honey-tools.ts'
 import { createSubLog, defaultSubLogPath } from './sub-log.ts'
-import { registerHoneyLogRoute } from './web-log.ts'
+import { registerHoneyRoutes } from './web-log.ts'
+import { SessionStats } from './session-stats.ts'
 import type { HoneyCategory } from './types.ts'
 import type { RestorationEvent } from './honey-engine.ts'
 
@@ -186,12 +187,14 @@ export function apply(ctx: Context, rawConfig: Config): void {
   const config = unwrapConfig(rawConfig)
   const enabled = config.enabled !== false
   const logLevel = normalizeLogLevel(config.logLevel)
+  const stats = new SessionStats()
   const engine = new HoneyEngine({
     format: normalizeFormat(config.honeyFormat),
     ...(typeof config.maxEntriesPerScope === 'number' ? { maxEntriesPerScope: config.maxEntriesPerScope } : {}),
     onRestoration: (payload) => {
       // F10: fire a value-safe audit event so commands/renderers/other plugins
       // can observe restoration without ever receiving secret material.
+      stats.addRestorations(payload.scopeKey, payload.restorations)
       ctx.emit('honey/restored', payload)
     },
   })
@@ -204,20 +207,33 @@ export function apply(ctx: Context, rawConfig: Config): void {
       : undefined
 
   /**
-   * One mapping scope per agent.
+   * One mapping scope per conversation.
    *
    * `agent/pre-step` hands over the `Agent`, and `tools/post-execute` hands over
-   * `exec.agent` — a stable object per conversation. Keying this WeakMap on it
-   * gives every conversation its own bucket without needing a session id, and
-   * the entry disappears when the agent is collected. Sharing one global bucket
-   * would instead derive the same fake for the same secret in every
-   * conversation, letting anyone comparing two transcripts tell that both used
-   * one credential.
+   * `exec.agent`. When the agent exposes its durable Session id the scope key
+   * derives from it (`session:<id>`), so a browser-side surface can address
+   * the same bucket without ever touching the agent object. Agents without a
+   * Session (synthetic harness passes) fall back to a WeakMap identity. Either
+   * way every conversation gets its own bucket: sharing one global bucket
+   * would derive the same fake for the same secret in every conversation,
+   * letting anyone comparing two transcripts tell that both used one
+   * credential.
    */
   const scopeKeys = new WeakMap<object, string>()
   let scopeCounter = 0
+  const sessionIdOf = (agent: unknown): string | undefined => {
+    const session = (agent as { session?: { id?: unknown } } | undefined)?.session
+    const id = session?.id
+    return typeof id === 'string' && id.length > 0 ? id : undefined
+  }
   const scopeKeyFor = (agent: unknown): string | undefined => {
     if (typeof agent !== 'object' || agent === null) return undefined
+    const sessionId = sessionIdOf(agent)
+    if (sessionId !== undefined) {
+      const key = `session:${sessionId}`
+      stats.bind(sessionId, key)
+      return key
+    }
     let key = scopeKeys.get(agent)
     if (key === undefined) {
       scopeCounter += 1
@@ -233,8 +249,9 @@ export function apply(ctx: Context, rawConfig: Config): void {
   const debug = (message: string): void => {
     if (logLevel === 'debug') ctx.logger.debug(message)
   }
-  const reportSubstitutions = (surface: string, report: SanitizeReport): void => {
+  const reportSubstitutions = (surface: string, report: SanitizeReport, scopeKey: string | undefined): void => {
     if (report.total === 0) return
+    stats.addSubstitutions(scopeKey, report.total)
     info(`[honey-guard] ${surface}: ${report.total} secret(s) replaced [${formatHits(report.hits)}]`)
     // Honey tokens leave the process only under the explicit logHoneys opt-in;
     // the default record stays correlation-free.
@@ -243,7 +260,8 @@ export function apply(ctx: Context, rawConfig: Config): void {
       : {}
     subLog?.write({ time: new Date().toISOString(), surface, total: report.total, hits: report.hits, ...honeys })
   }
-  const warnCanary = (surface: string, hits: CanaryHit[]): void => {
+  const warnCanary = (surface: string, hits: CanaryHit[], scopeKey: string | undefined): void => {
+    if (hits.length > 0) stats.addCanaryHits(scopeKey, hits.length)
     for (const hit of hits) {
       // The canary itself is harmless by construction — it is a fake AWS key
       // that no live mapping ever produces — so logging it leaks nothing real.
@@ -281,12 +299,12 @@ export function apply(ctx: Context, rawConfig: Config): void {
       const content = (message as { content?: readonly ContentBlock[] }).content
       if (!Array.isArray(content)) continue
       for (const block of content) {
-        if (block.type === 'text' || block.type === 'reasoning') warnCanary('pre-step', canaries.scan(block.text, scopeKey))
+        if (block.type === 'text' || block.type === 'reasoning') warnCanary('pre-step', canaries.scan(block.text, scopeKey), scopeKey)
       }
     }
 
     const { messages, report } = sanitizeMessages(claimed, engine, scopeKey)
-    reportSubstitutions('pre-step', report)
+    reportSubstitutions('pre-step', report, scopeKey)
     if (messages === claimed) return decision
     // `PreStepDecision.messages` is a mutable `UserMessage[]`, and the loop
     // appends exactly this array, so hand back a fresh mutable one.
@@ -313,11 +331,11 @@ export function apply(ctx: Context, rawConfig: Config): void {
     // echoes prior context, an API that returns our own fakes back).
     const scopeKey = scopeKeyFor(exec.agent)
     for (const block of source) {
-      if (block.type === 'text' || block.type === 'reasoning') warnCanary(`tool ${String(exec.name)}`, canaries.scan(block.text, scopeKey))
+      if (block.type === 'text' || block.type === 'reasoning') warnCanary(`tool ${String(exec.name)}`, canaries.scan(block.text, scopeKey), scopeKey)
     }
 
     const { blocks, report } = sanitizeBlocks(source, engine, scopeKey)
-    reportSubstitutions(`tool ${String(exec.name)}`, report)
+    reportSubstitutions(`tool ${String(exec.name)}`, report, scopeKey)
     if (blocks === source) return decision
     // Built explicitly rather than spread: `PostToolDecision` is a union whose
     // members disagree on `content` vs `value`, and spreading would merge a
@@ -371,11 +389,16 @@ export function apply(ctx: Context, rawConfig: Config): void {
   // --- F12: the settings card backend --------------------------------------
   //
   // The client bundle (`src/client/`) renders the substitution log on the
-  // plugin's settings card; this route is its data source. No-ops on profiles
-  // without the web server (headless).
-  registerHoneyLogRoute(ctx, {
+  // plugin's settings card, the session panel polls per-session counters, and
+  // the selection action marks values sensitive. These routes are their data
+  // source. No-ops on profiles without the web server (headless).
+  registerHoneyRoutes(ctx, {
     path: subLog?.path ?? defaultSubLogPath(),
     logFileEnabled: subLog !== undefined,
+    enabled,
+    engine,
+    stats,
+    canaries,
   })
 
   // --- Explicit restore surface -------------------------------------------

@@ -24,7 +24,7 @@ function createHarness() {
   const provided = new Map<string, unknown>()
   const emitted = new Map<string, unknown[]>()
   const registeredTools: Array<{ name: string }> = []
-  const registeredRoutes: Array<{ kind: string; path: string }> = []
+  const registeredRoutes: Array<{ kind: string; path: string; handler: (req: unknown, res: unknown, peer?: unknown) => unknown }> = []
 
   const ctx = {
     on(event: string, handler: AnyHandler) {
@@ -48,7 +48,7 @@ function createHarness() {
       cb(ctx)
     },
     webServer: {
-      register(route: { kind: string; path: string }) {
+      register(route: { kind: string; path: string; handler: (req: unknown, res: unknown, peer?: unknown) => unknown }) {
         registeredRoutes.push(route)
         return () => {}
       },
@@ -421,5 +421,57 @@ describe('restoration audit event (F10)', () => {
     const restored = guard.restoreText('agent-1', 'nothing honey here')
     expect(restored).toBe('nothing honey here')
     expect(emitted.has('honey/restored')).toBe(false)
+  })
+})
+describe('session-scoped counters', () => {
+  /** Invoke one captured web route and parse its JSON body. */
+  async function callRoute(
+    routes: Array<{ path: string; handler: (req: unknown, res: unknown, peer?: unknown) => unknown }>,
+    path: string,
+    url: string,
+  ): Promise<{ status: number; body: any }> {
+    const route = routes.find((r) => r.path === path)!
+    const out = { status: 0, body: undefined as any }
+    await route.handler(
+      { method: 'GET', url, headers: { host: '127.0.0.1:8080' } },
+      {
+        writeHead(status: number) {
+          out.status = status
+        },
+        end(payload: string) {
+          out.body = JSON.parse(payload)
+        },
+      },
+    )
+    return out
+  }
+
+  it('keys the mapping by the durable session id and attributes substitutions to it', async () => {
+    const { ctx, handlers, registeredRoutes } = createHarness()
+    apply(ctx, {})
+
+    // An agent that exposes its Session: the scope key derives from its id.
+    const agent = { id: 'agent-x', session: { id: 'sess-42' } }
+    const admitted = [userMessage([text(`key ${AWS}`)])]
+    const decision = (await handlers.get('agent/pre-step')?.(
+      payloadFor(agent, admitted),
+      async () => ({ kind: 'enter', messages: admitted }),
+    )) as { messages: RequestMessage[] }
+    expect(JSON.stringify(decision.messages)).not.toContain(AWS)
+
+    const res = await callRoute(registeredRoutes, '/api/honey-guard/session', '/api/honey-guard/session?sessionId=sess-42')
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({ ok: true, sessionId: 'sess-42', substituted: 1, canaryArmed: true })
+
+    // Another conversation's counters stay untouched.
+    const other = await callRoute(registeredRoutes, '/api/honey-guard/session', '/api/honey-guard/session?sessionId=other')
+    expect(other.body).toMatchObject({ substituted: 0, canaryHits: 0 })
+  })
+
+  it('does not create a canary for a session the guard never saw', async () => {
+    const { ctx, registeredRoutes } = createHarness()
+    apply(ctx, {})
+    const res = await callRoute(registeredRoutes, '/api/honey-guard/session', '/api/honey-guard/session?sessionId=unseen')
+    expect(res.body).toMatchObject({ substituted: 0, restored: 0, canaryHits: 0, canaryArmed: false })
   })
 })

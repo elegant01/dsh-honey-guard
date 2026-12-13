@@ -110,6 +110,7 @@ function readValues(args: unknown): string[] {
 export function createHoneyMarkTool(deps: HoneyToolsDeps): ToolDefinition {
   return {
     name: HONEY_MARK_NAME,
+    host: 'independent',
     description:
       'Mark one or more literal values as sensitive. From now on, every occurrence ' +
       'of these values in messages or tool output is replaced with a fake honey ' +
@@ -156,6 +157,7 @@ export function createHoneyMarkTool(deps: HoneyToolsDeps): ToolDefinition {
 export function createHoneyRestoreTool(deps: HoneyToolsDeps): ToolDefinition {
   return {
     name: HONEY_RESTORE_NAME,
+    host: 'independent',
     description:
       'Restore the real values behind the given honey tokens for the current ' +
       'session. The restored values are written into the transcript for the ' +
@@ -192,9 +194,10 @@ export function createHoneyRestoreTool(deps: HoneyToolsDeps): ToolDefinition {
           createUserMessage({
             content: [{ type: 'text', text: `[honey-guard] 已还原的敏感值：\n${restoredText.join('\n')}` }],
             // `ptc-mode` is the source kind DSH itself uses for deferred,
-            // tool-produced user context; the kind union is closed, so we ride
-            // the existing value rather than minting a new one.
-            source: { kind: 'ptc-mode' },
+            // tool-produced user context. The bare dsh-llm declaration does not
+            // merge that kind (another package owns it), so the cast keeps the
+            // runtime value while satisfying the narrower compile-time union.
+            source: { kind: 'ptc-mode' } as never,
           }),
         )
       }
@@ -218,6 +221,7 @@ interface SessionHoneyMapLike {
 export function createHoneyStatsTool(deps: HoneyToolsDeps): ToolDefinition {
   return {
     name: HONEY_STATS_NAME,
+    host: 'independent',
     description:
       'Report aggregate, value-free statistics of the honey guard: how many ' +
       'values are mapped, how many substitutions and restorations happened ' +

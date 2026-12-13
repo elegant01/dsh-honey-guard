@@ -1,18 +1,22 @@
 /**
- * `GET /api/honey-guard/log` — the value-safe log over the host's web server.
+ * The plugin's HTTP surface: the substitution log, per-session counters, and
+ * the selection action's mark endpoint.
  *
- * The settings card (`src/client/`) renders the substitution log in-app; this
- * route is how the renderer reads it. It serves the same JSONL records the
- * `honey_log` tool reads, so the value-safety contract is inherited from
- * `sub-log.ts`: surfaces, category counts and canary ids only.
+ * ## Admission
  *
- * The listener binds loopback, but a loopback bind alone is not a trust
- * boundary — a DNS-rebinding page can reach 127.0.0.1 too. So, like the other
- * local plugin surfaces, the handler additionally requires a loopback Host
- * header and (when present) a loopback Origin.
+ * DSH 0.3.0 routes take an `auth` policy and admit authenticated remote peers
+ * (device pairing / web remote connections); 0.2.x ignores the field. The rule
+ * below keeps the guard's own loopback-only posture for anonymous traffic while
+ * letting an authenticated Peer in: loopback Host/Origin requests are admitted
+ * anonymously, everything else must present a live Peer. The handler repeats
+ * the check because a loopback bind alone is not a trust boundary — a
+ * DNS-rebinding page can reach 127.0.0.1 too.
  *
- * The route is registered through `ctx.inject(['webServer'], …)` so profiles
- * without the web server (headless) simply never mount it.
+ * ## Value safety
+ *
+ * No response ever carries a real value. The log serves the same value-safe
+ * JSONL records the `honey_log` tool reads; session counters are numbers; the
+ * mark endpoint only echoes a count.
  *
  * @module dsh-honey-guard/web-log
  */
@@ -21,13 +25,35 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only import: this package declaration-merges `Context.webServer`.
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import type { WebAuthPolicy, WebAuthRequest } from '@deepseek-ai/dsh-host-webserver'
 import { HONEY_LOG_DEFAULT_LIMIT, HONEY_LOG_MAX_LIMIT, readSubLogTail } from './honey-log.ts'
+import { HONEY_LOG_ROUTE, HONEY_MARK_ROUTE, HONEY_SESSION_ROUTE } from './routes.ts'
+import type { HoneyEngine } from './honey-engine.ts'
+import type { CanaryTracker } from './canary.ts'
+import type { SessionStats } from './session-stats.ts'
 
-/** Where the card fetches the log. */
-export const HONEY_LOG_ROUTE = '/api/honey-guard/log'
+export { HONEY_LOG_ROUTE, HONEY_MARK_ROUTE, HONEY_SESSION_ROUTE } from './routes.ts'
+
+/** Largest accepted mark request body. */
+const MARK_BODY_LIMIT = 64 * 1024
+/** Hard cap on values accepted by one mark request. */
+const MARK_MAX_VALUES = 100
+/** Hard cap on one marked value's length. */
+const MARK_MAX_VALUE_LENGTH = 4096
 
 /** Loopback hostnames a local plugin surface may be addressed by. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+/** Anything with the request's headers; Node's and the auth request's both fit. */
+type HeaderCarrier = IncomingMessage['headers'] | Headers | Readonly<Record<string, string | readonly string[] | undefined>>
+
+/** Read one header from either a Node header bag, a Headers instance, or a record. */
+function headerValue(headers: HeaderCarrier, name: string): string | undefined {
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) return headers.get(name) ?? undefined
+  const raw = (headers as Record<string, string | readonly string[] | undefined>)[name]
+  if (raw === undefined) return undefined
+  return typeof raw === 'string' ? raw : raw.join(', ')
+}
 
 /** Strip the optional :port from a Host header value, IPv6-bracket aware. */
 function hostnameOfHost(host: string): string {
@@ -60,18 +86,43 @@ function originIsLoopback(origin: string | undefined): boolean {
   }
 }
 
+function loopbackRequest(headers: HeaderCarrier): boolean {
+  return hostIsLoopback(headerValue(headers, 'host')) && originIsLoopback(headerValue(headers, 'origin'))
+}
+
+/**
+ * Route admission rule shared by every route: loopback traffic stays anonymous,
+ * anything else must present an authenticated Peer (DSH 0.3.0 admission).
+ */
+export function honeyAuthRule(request: WebAuthRequest): WebAuthPolicy {
+  return loopbackRequest(request.headers) ? 'anonymous' : 'required'
+}
+
+/** A request is admitted when an authenticated Peer carried it, or it is loopback. */
+function admitted(req: IncomingMessage, peer: unknown): boolean {
+  return peer !== undefined || loopbackRequest(req.headers)
+}
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body)
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
   res.end(payload)
 }
 
-/** What the route needs from the plugin activation. */
-export interface HoneyLogRouteDeps {
+/** What the routes need from the plugin activation. */
+export interface HoneyRouteDeps {
   /** Where the sink writes; also reported so the card can show it. */
   path: string
   /** Whether the sink is currently on, so the card can explain an empty log. */
   logFileEnabled: boolean
+  /** Master switch state, reported to the session panel. */
+  enabled: boolean
+  /** The mapping engine the mark endpoint writes into. */
+  engine: HoneyEngine
+  /** Per-session counters the panel reads. */
+  stats: SessionStats
+  /** Canary registry, so the panel can show whether the trap is armed. */
+  canaries: CanaryTracker
 }
 
 /** The response body of `GET /api/honey-guard/log`. */
@@ -87,6 +138,22 @@ export interface HoneyLogRouteBody {
   fileExists: boolean
 }
 
+/** The response body of `GET /api/honey-guard/session`. */
+export interface HoneySessionBody {
+  ok: true
+  enabled: boolean
+  sessionId: string
+  substituted: number
+  restored: number
+  canaryHits: number
+  canaryArmed: boolean
+}
+
+/** The scope key a Session id always drives; the same key `agent/pre-step` derives. */
+function scopeKeyOf(sessionId: string): string {
+  return `session:${sessionId}`
+}
+
 function readLimit(req: IncomingMessage): number {
   try {
     const url = new URL(req.url ?? '', 'http://localhost')
@@ -98,13 +165,13 @@ function readLimit(req: IncomingMessage): number {
   }
 }
 
-function logHandler(deps: HoneyLogRouteDeps) {
-  return (req: IncomingMessage, res: ServerResponse): void => {
+function logHandler(deps: HoneyRouteDeps) {
+  return (req: IncomingMessage, res: ServerResponse, peer?: unknown): void => {
     if (req.method !== 'GET') {
       json(res, 405, { error: 'method not allowed' })
       return
     }
-    if (!hostIsLoopback(req.headers.host) || !originIsLoopback(req.headers.origin)) {
+    if (!admitted(req, peer)) {
       json(res, 403, { error: 'request-not-trusted' })
       return
     }
@@ -122,15 +189,118 @@ function logHandler(deps: HoneyLogRouteDeps) {
   }
 }
 
+function sessionHandler(deps: HoneyRouteDeps) {
+  return (req: IncomingMessage, res: ServerResponse, peer?: unknown): void => {
+    if (req.method !== 'GET') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    if (!admitted(req, peer)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    let sessionId: string | null = null
+    try {
+      sessionId = new URL(req.url ?? '', 'http://localhost').searchParams.get('sessionId')
+    } catch {
+      sessionId = null
+    }
+    if (sessionId === null || sessionId.trim() === '') {
+      json(res, 400, { error: 'missing sessionId' })
+      return
+    }
+    const scopeKey = scopeKeyOf(sessionId)
+    deps.stats.bind(sessionId, scopeKey)
+    const counters = deps.stats.read(scopeKey)
+    const body: HoneySessionBody = {
+      ok: true,
+      enabled: deps.enabled,
+      sessionId,
+      substituted: counters.substituted,
+      restored: counters.restored,
+      canaryHits: counters.canaryHits,
+      canaryArmed: deps.canaries.canaryFor(scopeKey) !== undefined,
+    }
+    json(res, 200, body)
+  }
+}
+
+/** Read one bounded JSON body; resolves undefined when it is too large or malformed. */
+async function readJsonBody(req: IncomingMessage): Promise<unknown | undefined> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string)
+    size += buf.length
+    if (size > MARK_BODY_LIMIT) return undefined
+    chunks.push(buf)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+function markHandler(deps: HoneyRouteDeps) {
+  return async (req: IncomingMessage, res: ServerResponse, peer?: unknown): Promise<void> => {
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    if (!admitted(req, peer)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    const body = await readJsonBody(req)
+    if (typeof body !== 'object' || body === null) {
+      json(res, 400, { error: 'invalid body' })
+      return
+    }
+    const { sessionId, values } = body as { sessionId?: unknown; values?: unknown }
+    if (typeof sessionId !== 'string' || sessionId.trim() === '' || !Array.isArray(values)) {
+      json(res, 400, { error: 'invalid body' })
+      return
+    }
+    const accepted = values
+      .filter((v): v is string => typeof v === 'string' && v.length > 0 && v.length <= MARK_MAX_VALUE_LENGTH)
+      .slice(0, MARK_MAX_VALUES)
+    const scopeKey = scopeKeyOf(sessionId)
+    deps.stats.bind(sessionId, scopeKey)
+    const scope = deps.engine.scope(scopeKey)
+    let marked = 0
+    for (const value of accepted) {
+      // Same dedup contract as `honey_mark`: a repeated value updates nothing.
+      const entry = deps.engine.honeyFor(scope, value, 'custom')
+      if (entry.count === 0) {
+        entry.count += 1
+        marked += 1
+      }
+    }
+    json(res, 200, { ok: true, marked })
+  }
+}
+
 /**
- * Mount `GET /api/honey-guard/log`. Returns without registering when the
- * profile has no web server service.
+ * Mount the guard's routes. Returns without registering when the profile has
+ * no web server service.
  */
-export function registerHoneyLogRoute(ctx: Context, deps: HoneyLogRouteDeps): void {
+export function registerHoneyRoutes(ctx: Context, deps: HoneyRouteDeps): void {
   ctx.inject(['webServer'], (webCtx) => {
-    webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: HONEY_LOG_ROUTE, handler: logHandler(deps) }),
-      'honey-guard:log-route',
-    )
+    const register = (path: string, handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>, label: string): void => {
+      webCtx.effect(
+        () =>
+          webCtx.webServer.register({
+            kind: 'exact',
+            path,
+            handler: handler as never,
+            auth: honeyAuthRule,
+          }),
+        label,
+      )
+    }
+    register(HONEY_LOG_ROUTE, logHandler(deps), 'honey-guard:log-route')
+    register(HONEY_SESSION_ROUTE, sessionHandler(deps), 'honey-guard:session-route')
+    register(HONEY_MARK_ROUTE, markHandler(deps), 'honey-guard:mark-route')
   })
 }

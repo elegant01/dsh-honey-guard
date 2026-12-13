@@ -82,7 +82,17 @@
 
 ### 设置里的日志卡片
 
-桌面端还有一块 UI：打开 **设置 → 插件 → dsh-honey-guard**，插件卡片上直接渲染同样的时间线（状态点 + 总数 + 手动刷新，最长滚动 50 条）。数据走主进程挂在本地 web server 上的 `GET /api/honey-guard/log`（仅回环 Host/Origin，防 DNS rebinding），响应就是上面那些值安全字段。headless profile 没有 web 服务，路由自动不挂载，卡片显示"接口不可达"而脱敏本身不受影响。
+桌面端还有一块 UI：打开 **设置 → 插件 → dsh-honey-guard**，插件卡片上直接渲染同样的时间线（状态点 + 总数 + 手动刷新，最长滚动 50 条）。数据走主进程挂在本地 web server 上的 `GET /api/honey-guard/log`，响应就是上面那些值安全字段。鉴权在 DSH 0.3.0 起走宿主标准路由策略：回环 Host/Origin 匿名放行（并继续做 DNS rebinding 校验），Web 远程连接则要求已配对的 Peer。headless profile 没有 web 服务，路由自动不挂载，卡片显示"接口不可达"而脱敏本身不受影响。
+
+### 选中文本 → 标记为敏感（DSH 0.3.0+）
+
+在对话里选中任意文本（比如刚粘进去的密钥），浮出的操作条里点 **标记**，选中的内容立刻进入本会话的脱敏名单——之后它出现在消息或工具输出里都会被换掉，不用再让模型转一道 `honey_mark`。选中文字本身不会回显到界面，只回一个计数。
+
+实现走 0.3.0 新增的文本交互 API（`uiConversation.interactions` + `conversation.chat.text-interaction` 插槽）和 `POST /api/honey-guard/mark`。2.x 宿主没有这些服务，该入口不出现，其余功能不受影响。
+
+### 会话面板（DSH 0.3.0+）
+
+右侧会话面板会出现一条 **蜜罐守卫** 活动：显示本会话已替换/已还原的计数；金丝雀一旦命中，条目变成 `attention` 告警状态（悬停看详情），不用翻日志。数据来自 `GET /api/honey-guard/session?sessionId=…`，只含计数与布防状态。只有面板或会话岛持有它时才轮询（5s），关闭即停。
 
 ## 安装
 
@@ -101,7 +111,7 @@ pnpm run check   # typecheck + vitest + tsdown build
 
 - **Admission-time 替换**：出站脱敏发生在消息进入会话之前（`agent/pre-step` 返回的批次即入会内容），因此会话文件从源头就是蜜罐。
 - **区间合并替换**：检测器区间与手动标记区间先对原文合并（重叠跳过、长值优先），再一次性 cursor 拼接——蜜罐永不进入被扫描文本。
-- **每会话独立映射**：`WeakMap<agent, scope>` 按 agent 对象分桶，被回收自动清理；映射表纯内存，不落盘。
+- **每会话独立映射**：优先按持久会话 id 分桶（`session:<id>`，浏览器侧入口也能寻址同一桶）；没有会话的合成调用回退到 `WeakMap<agent, scope>`。映射表纯内存，不落盘。
 - **值安全**：日志、统计、审计事件（`honey/restored`）均不含真实值或蜜罐值。
 
 ## License

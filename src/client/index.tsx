@@ -1,23 +1,31 @@
 /**
- * Browser half: the substitution log on the plugin's settings card.
+ * Browser half of the guard.
  *
- * The host mounts plugin config panes on `plugins.bundle.config` (keyed by
- * bundle package name). That slot is declared by the host at runtime — the
- * published slots types don't carry it — so we augment SlotMap ourselves to
- * make the types match the real slot.
+ * Three surfaces, each independent of the others:
  *
- * `slots.inject` waits for the declaration: the owner page loads only when the
- * user opens settings, so no client package edge to that page is needed (the
- * 0.2.x owner package `dsh-client-ui-settings-plugins` was removed in 0.3.0
- * in favor of `dsh-client-ui-plugin-manager`, and depending on either would
- * break the other).
+ *   - the settings card (`plugins.bundle.config`) showing the substitution log;
+ *   - the text-selection action (DSH 0.3.0 `conversation.chat.text-interaction`
+ *     + `uiConversation.interactions`) that marks selected text sensitive;
+ *   - the Session panel activity (DSH 0.3.0 `sessionPanelActivities`) showing
+ *     per-conversation counters and raising a canary alarm.
+ *
+ * The 0.3.0-only surfaces activate through cordis service injection: on a 0.2.x
+ * host those services never appear, the callbacks never run, and the settings
+ * card keeps working unchanged. Slot registrations wait for their slot
+ * declarations, so page load order does not matter.
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
+import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { HoneyGuardCard } from './HoneyGuardCard.tsx'
+import { SelectionSurface } from './SelectionSurface.tsx'
+import { createGuardActivity } from './panel.ts'
+import { setPickedSelection } from './selection.ts'
 import { en, zh, type HoneyGuardSettingsKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -36,17 +44,19 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export const name = 'dsh-honey-guard-client'
 export const inject = ['slots', 'locale']
 
+const NAMESPACE = 'settings.honey-guard'
+
 export function apply(ctx: ClientContext): void {
   try {
-    const namespace = 'settings.honey-guard'
-    ctx.effect(() => ctx.locale.register(namespace, { zh, en }), 'honey-guard: settings copy')
+    ctx.effect(() => ctx.locale.register(NAMESPACE, { zh, en }), 'honey-guard: settings copy')
 
+    // Settings card: the substitution log.
     ctx.slots.inject('plugins.bundle.config', () =>
       ctx.slots.register(
         {
           name: 'plugins.bundle.config',
           key: 'dsh-honey-guard',
-          locale: namespace,
+          locale: NAMESPACE,
         },
         () => <HoneyGuardCard />,
       ),
@@ -54,5 +64,63 @@ export function apply(ctx: ClientContext): void {
   } catch (error: unknown) {
     // A card that fails to load must never take the host settings page down.
     console.error('[dsh-honey-guard] client card failed to load (guard unaffected):', error)
+  }
+
+  // Text selection → mark the selected text sensitive (DSH 0.3.0+).
+  try {
+    ctx.inject(['uiConversation'], (conversationCtx) => {
+      try {
+        conversationCtx.effect(
+          () =>
+            conversationCtx.slots.inject('conversation.chat.text-interaction', () =>
+              conversationCtx.slots.register(
+                {
+                  name: 'conversation.chat.text-interaction',
+                  key: 'honey-guard',
+                  locale: NAMESPACE,
+                  inject: (sessionId) => ({ sessionId }),
+                },
+                (props) => <SelectionSurface {...props} />,
+              ),
+            ),
+          'honey-guard:selection-surface',
+        )
+        conversationCtx.effect(
+          () =>
+            conversationCtx.uiConversation.interactions.register({
+              id: 'honey-guard',
+              onInteraction: (request) => {
+                if (!request.hasSelection) return
+                const text = request.readText()
+                if (text === null || text.trim().length === 0) return
+                setPickedSelection({ sessionId: String(request.sessionId), text })
+                request.open()
+              },
+            }),
+          'honey-guard:selection-handler',
+        )
+      } catch (error: unknown) {
+        console.error('[dsh-honey-guard] selection action failed to load (guard unaffected):', error)
+      }
+    })
+  } catch (error: unknown) {
+    console.error('[dsh-honey-guard] selection action unavailable:', error)
+  }
+
+  // Session panel activity: per-conversation counters and canary alarm (DSH 0.3.0+).
+  try {
+    ctx.inject(['sessionPanelActivities'], (panelCtx) => {
+      try {
+        const t = panelCtx.locale.bind(NAMESPACE)
+        panelCtx.effect(
+          () => panelCtx.sessionPanelActivities.register(createGuardActivity(t)),
+          'honey-guard:session-activity',
+        )
+      } catch (error: unknown) {
+        console.error('[dsh-honey-guard] session panel activity failed to load (guard unaffected):', error)
+      }
+    })
+  } catch (error: unknown) {
+    console.error('[dsh-honey-guard] session panel unavailable:', error)
   }
 }

@@ -214,6 +214,7 @@ function normalizeLimit(value: unknown): number {
 export function createHoneyLogTool(deps: HoneyLogDeps = {}): ToolDefinition {
   return {
     name: HONEY_LOG_NAME,
+    host: 'independent',
     description:
       'Show the most recent honey-guard substitution log records as a timeline. ' +
       'The log is value-safe: it contains event kinds, category counts and ' +
