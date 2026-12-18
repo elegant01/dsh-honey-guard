@@ -86,6 +86,35 @@ function fakePem(seed: string): string {
  * the model reads it as an ordinary key and does not start second-guessing the
  * format (which is what produces "syntax hallucination").
  */
+/** Deterministic base64url of derived bytes, safe for JWT segments. */
+function base64url(seed: string, length: number): string {
+  return expand(seed, length).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+/**
+ * A complete GCP service-account object. The detector matches the whole JSON
+ * blob, so the replacement must itself be valid JSON — including a structurally
+ * correct (escaped, single-line) private key — or the model sees broken syntax.
+ */
+function fakeGcpServiceAccount(seed: string): string {
+  const project = `hny-${toAlphabet(expand(`${seed}:project`, 10), 'abcdefghijklmnopqrstuvwxyz0123456789')}`
+  const keyId = toAlphabet(expand(`${seed}:id`, 40), 'abcdef0123456789')
+  const pem = fakePem(`${seed}:pem`).replace(/\n/g, '\\n')
+  const clientId = expand(`${seed}:client`, 8).readBigUInt64BE(0).toString()
+  return JSON.stringify({
+    type: 'service_account',
+    project_id: project,
+    private_key_id: keyId,
+    private_key: `${pem}\n`,
+    client_email: `${project}@${project}.iam.gserviceaccount.com`,
+    client_id: clientId,
+    auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+    token_uri: 'https://oauth2.googleapis.com/token',
+    auth_provider_x509_cert_url: 'https://www.googleapis.com/oauth2/v1/certs',
+    client_x509_cert_url: `https://www.googleapis.com/robot/v1/metadata/x509/${project}%40${project}.iam.gserviceaccount.com`,
+  })
+}
+
 const GENERATORS: Record<HoneyCategory, (seed: string) => string> = {
   aws_key: (seed) => `AKIA${toAlphabet(expand(seed, 16), UPPER_ALNUM)}`,
   openai_key: (seed) => `sk-${toAlphabet(expand(seed, 48), MIXED_ALNUM)}`,
@@ -94,6 +123,19 @@ const GENERATORS: Record<HoneyCategory, (seed: string) => string> = {
   bearer: (seed) => toAlphabet(expand(seed, 40), BASE64URL),
   pem: (seed) => fakePem(seed),
   custom: (seed) => `HNY${toAlphabet(expand(seed, 29), UPPER_ALNUM)}`,
+  gcp_service_account: (seed) => fakeGcpServiceAccount(seed),
+  azure_connection: (seed) =>
+    `DefaultEndpointsProtocol=https;AccountName=${toAlphabet(expand(`${seed}:account`, 16), 'abcdefghijklmnopqrstuvwxyz0123456789')};AccountKey=${expand(`${seed}:key`, 32).toString('base64')};EndpointSuffix=core.windows.net`,
+  slack_token: (seed) => `xoxb-${toAlphabet(expand(`${seed}:a`, 12), '0123456789')}-${toAlphabet(expand(`${seed}:b`, 12), '0123456789')}-${toAlphabet(expand(`${seed}:c`, 24), MIXED_ALNUM)}`,
+  stripe_key: (seed) => `sk_live_${toAlphabet(expand(seed, 24), MIXED_ALNUM)}`,
+  npm_token: (seed) => `npm_${toAlphabet(expand(seed, 36), MIXED_ALNUM)}`,
+  jwt: (seed) => {
+    // base64url of {"alg":"HS256","typ":"JWT"}; a stable, well-formed header.
+    const header = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'
+    const payload = base64url(`${seed}:payload`, 32)
+    const signature = base64url(`${seed}:signature`, 32)
+    return `${header}.${payload}.${signature}`
+  },
 }
 
 /** A scope bucket remembers which key it was created under. */

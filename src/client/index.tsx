@@ -23,6 +23,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { HoneyGuardCard } from './HoneyGuardCard.tsx'
+import { HoneyGuardSection } from './HoneyGuardSection.tsx'
 import { SelectionSurface } from './SelectionSurface.tsx'
 import { createGuardActivity } from './panel.ts'
 import { setPickedSelection } from './selection.ts'
@@ -37,6 +38,11 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       kind: 'keyed'
       scope: 'root'
       owner: { children?: never }
+    }
+    'settings.section': {
+      kind: 'list'
+      scope: 'root'
+      owner: { close: () => void }
     }
   }
 }
@@ -59,6 +65,22 @@ export function apply(ctx: ClientContext): void {
           locale: NAMESPACE,
         },
         () => <HoneyGuardCard />,
+      ),
+    )
+
+    // Settings nav entry: a dedicated「蜜罐守卫」page so the guard is reachable
+    // straight from Settings, not only through 设置 → 插件 → dsh-honey-guard.
+    const sectionT = ctx.locale.bind(NAMESPACE)
+    ctx.slots.inject('settings.section', () =>
+      ctx.slots.register(
+        {
+          name: 'settings.section',
+          id: 'honey-guard',
+          order: 45,
+          label: () => sectionT('panelTitle'),
+          locale: NAMESPACE,
+        },
+        (props) => <HoneyGuardSection t={props.t} />,
       ),
     )
   } catch (error: unknown) {

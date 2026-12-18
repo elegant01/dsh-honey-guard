@@ -13,3 +13,7 @@ export const HONEY_LOG_ROUTE = '/api/honey-guard/log'
 export const HONEY_SESSION_ROUTE = '/api/honey-guard/session'
 /** Where the selection action marks values sensitive. */
 export const HONEY_MARK_ROUTE = '/api/honey-guard/mark'
+/** P2/P1: aggregate coverage, false-positive rates, isolation and canary timeline. */
+export const HONEY_STATS_ROUTE = '/api/honey-guard/stats'
+/** P3: canary-leak event timeline. */
+export const HONEY_CANARY_EVENTS_ROUTE = '/api/honey-guard/canary-events'

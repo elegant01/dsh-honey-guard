@@ -27,12 +27,27 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { WebAuthPolicy, WebAuthRequest } from '@deepseek-ai/dsh-host-webserver'
 import { HONEY_LOG_DEFAULT_LIMIT, HONEY_LOG_MAX_LIMIT, readSubLogTail } from './honey-log.ts'
-import { HONEY_LOG_ROUTE, HONEY_MARK_ROUTE, HONEY_SESSION_ROUTE } from './routes.ts'
+import {
+  HONEY_CANARY_EVENTS_ROUTE,
+  HONEY_LOG_ROUTE,
+  HONEY_MARK_ROUTE,
+  HONEY_SESSION_ROUTE,
+  HONEY_STATS_ROUTE,
+} from './routes.ts'
 import type { HoneyEngine } from './honey-engine.ts'
 import type { CanaryTracker } from './canary.ts'
 import type { SessionStats } from './session-stats.ts'
+import type { CoverageStats } from './coverage.ts'
+import type { FeedbackStore } from './feedback.ts'
+import type { CanaryEventStore } from './canary-events.ts'
 
-export { HONEY_LOG_ROUTE, HONEY_MARK_ROUTE, HONEY_SESSION_ROUTE } from './routes.ts'
+export {
+  HONEY_CANARY_EVENTS_ROUTE,
+  HONEY_LOG_ROUTE,
+  HONEY_MARK_ROUTE,
+  HONEY_SESSION_ROUTE,
+  HONEY_STATS_ROUTE,
+} from './routes.ts'
 
 /** Largest accepted mark request body. */
 const MARK_BODY_LIMIT = 64 * 1024
@@ -123,6 +138,14 @@ export interface HoneyRouteDeps {
   stats: SessionStats
   /** Canary registry, so the panel can show whether the trap is armed. */
   canaries: CanaryTracker
+  /** P2: coverage counters the panel renders. */
+  coverage?: CoverageStats
+  /** P1: feedback sink, used to compute false-positive rates. */
+  feedback?: FeedbackStore
+  /** P3: durable canary-event timeline. */
+  canaryEvents?: CanaryEventStore
+  /** P3: isolated sessions to highlight. */
+  isolatedSessions?: ReadonlySet<string>
 }
 
 /** The response body of `GET /api/honey-guard/log`. */
@@ -147,6 +170,41 @@ export interface HoneySessionBody {
   restored: number
   canaryHits: number
   canaryArmed: boolean
+  /** P2: this session's desensitization rate (replaced / scanned). */
+  coverageRate: number
+  /** P3: whether this session is isolated after a canary hit. */
+  isolated: boolean
+}
+
+/** P1: one detector's false-positive ranking row. */
+export interface FalsePositiveRateRow {
+  detector: string
+  falsePositives: number
+  hits: number
+  rate: number
+}
+
+/** The response body of `GET /api/honey-guard/stats`. */
+export interface HoneyStatsBody {
+  ok: true
+  logFileEnabled: boolean
+  coverage: {
+    totalScanned: number
+    totalReplaced: number
+    rate: number
+    sessions: number
+  }
+  unscanned: number
+  recentUnscanned: Array<{ time: string; surface: string; reason: string }>
+  falsePositiveRates: FalsePositiveRateRow[]
+  isolatedSessions: string[]
+  canaryEvents: Array<{ time: string; canary: string; sourceScope: string; currentScope?: string }>
+}
+
+/** The response body of `GET /api/honey-guard/canary-events`. */
+export interface HoneyCanaryEventsBody {
+  ok: true
+  events: Array<{ time: string; canary: string; sourceScope: string; currentScope?: string }>
 }
 
 /** The scope key a Session id always drives; the same key `agent/pre-step` derives. */
@@ -220,6 +278,75 @@ function sessionHandler(deps: HoneyRouteDeps) {
       restored: counters.restored,
       canaryHits: counters.canaryHits,
       canaryArmed: deps.canaries.canaryFor(scopeKey) !== undefined,
+      coverageRate: deps.coverage?.rateFor(scopeKey) ?? 0,
+      isolated: deps.isolatedSessions?.has(scopeKey) ?? false,
+    }
+    json(res, 200, body)
+  }
+}
+
+/** Aggregate per-detector hit counts from the value-safe substitution log. */
+function hitsByDetector(path: string): Record<string, number> {
+  const tail = readSubLogTail(path, HONEY_LOG_MAX_LIMIT)
+  const out: Record<string, number> = {}
+  if (tail === undefined) return out
+  for (const record of tail.records) {
+    for (const [name, count] of Object.entries(record.hits ?? {})) {
+      if (count !== undefined) out[name] = (out[name] ?? 0) + count
+    }
+  }
+  return out
+}
+
+function statsHandler(deps: HoneyRouteDeps) {
+  return (req: IncomingMessage, res: ServerResponse, peer?: unknown): void => {
+    if (req.method !== 'GET') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    if (!admitted(req, peer)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    const feedbackStats = deps.feedback?.stats(hitsByDetector(deps.path))
+    const byDetector = feedbackStats?.byDetector ?? {}
+    const falsePositiveRates: FalsePositiveRateRow[] = Object.entries(byDetector)
+      .map(([detector, value]) => ({ detector, ...value }))
+      .sort((a, b) => b.rate - a.rate || b.falsePositives - a.falsePositives)
+    const coverage = deps.coverage?.view() ?? {
+      totalScanned: 0,
+      totalReplaced: 0,
+      rate: 0,
+      sessions: 0,
+    }
+    const body: HoneyStatsBody = {
+      ok: true,
+      logFileEnabled: deps.logFileEnabled,
+      coverage,
+      unscanned: deps.coverage?.unscannedCount() ?? 0,
+      recentUnscanned: deps.coverage?.recentUnscanned(20) ?? [],
+      falsePositiveRates,
+      isolatedSessions: [...(deps.isolatedSessions ?? [])],
+      canaryEvents: deps.canaryEvents?.list(HONEY_LOG_MAX_LIMIT) ?? [],
+    }
+    json(res, 200, body)
+  }
+}
+
+function canaryEventsHandler(deps: HoneyRouteDeps) {
+  return (req: IncomingMessage, res: ServerResponse, peer?: unknown): void => {
+    if (req.method !== 'GET') {
+      json(res, 405, { error: 'method not allowed' })
+      return
+    }
+    if (!admitted(req, peer)) {
+      json(res, 403, { error: 'request-not-trusted' })
+      return
+    }
+    const limit = Math.min(HONEY_LOG_MAX_LIMIT, readLimit(req))
+    const body: HoneyCanaryEventsBody = {
+      ok: true,
+      events: deps.canaryEvents?.list(limit) ?? [],
     }
     json(res, 200, body)
   }
@@ -302,5 +429,7 @@ export function registerHoneyRoutes(ctx: Context, deps: HoneyRouteDeps): void {
     register(HONEY_LOG_ROUTE, logHandler(deps), 'honey-guard:log-route')
     register(HONEY_SESSION_ROUTE, sessionHandler(deps), 'honey-guard:session-route')
     register(HONEY_MARK_ROUTE, markHandler(deps), 'honey-guard:mark-route')
+    register(HONEY_STATS_ROUTE, statsHandler(deps), 'honey-guard:stats-route')
+    register(HONEY_CANARY_EVENTS_ROUTE, canaryEventsHandler(deps), 'honey-guard:canary-events-route')
   })
 }

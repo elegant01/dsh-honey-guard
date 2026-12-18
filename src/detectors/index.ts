@@ -21,6 +21,8 @@ export interface Detector {
   pattern: RegExp
   /** Capture group holding the secret; `0` (default) means the whole match. */
   group?: number
+  /** Custom-rule name, carried onto detections so `hits` can attribute by rule. */
+  ruleName?: string
 }
 
 const AWS_KEY = /(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])/g
@@ -38,6 +40,27 @@ const PEM_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRI
 const PEM_HEADER = /-----BEGIN [A-Z ]*PRIVATE KEY-----/g
 
 /**
+ * GCP service-account credentials are a flat JSON object; the nested PEM is an
+ * escaped string, so a brace-free character class covers the whole object
+ * without a nested quantifier (and therefore without catastrophic backtracking).
+ * A length ceiling keeps an unterminated blob from being scanned without bound.
+ */
+const GCP_SERVICE_ACCOUNT = /\{[^{}]{0,8192}"type"\s*:\s*"service_account"[^{}]{0,8192}\}/g
+/** Azure Storage connection string: `DefaultEndpointsProtocol=` plus `;`-joined fields. */
+const AZURE_CONNECTION = /DefaultEndpointsProtocol=[A-Za-z0-9=;:/._\-]{16,1024}/g
+/** Slack bot / user tokens. */
+const SLACK_TOKEN = /(?<![A-Za-z0-9])xox[bp]-[A-Za-z0-9-]{10,}/g
+/** Stripe live secret keys and restricted keys. */
+const STRIPE_KEY = /(?<![A-Za-z0-9_])(?:sk|rk)_live_[A-Za-z0-9]{10,}/g
+/** npm automation tokens. */
+const NPM_TOKEN = /(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}/g
+/**
+ * JWT: three base64url segments. Requiring the `eyJ` header (base64 of `{"`)
+ * and a minimum segment length avoids matching version strings like `1.2.3`.
+ */
+const JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+
+/**
  * Order matters only for readability: `dedupe` resolves overlaps by length, so
  * a detector listed later can still win a contested span.
  */
@@ -49,6 +72,12 @@ export const DETECTORS: readonly Detector[] = [
   { category: 'pem', pattern: PEM_BLOCK },
   { category: 'pem', pattern: PEM_HEADER },
   { category: 'bearer', pattern: BEARER, group: 1 },
+  { category: 'gcp_service_account', pattern: GCP_SERVICE_ACCOUNT },
+  { category: 'azure_connection', pattern: AZURE_CONNECTION },
+  { category: 'slack_token', pattern: SLACK_TOKEN },
+  { category: 'stripe_key', pattern: STRIPE_KEY },
+  { category: 'npm_token', pattern: NPM_TOKEN },
+  { category: 'jwt', pattern: JWT },
 ]
 
 function asGlobal(pattern: RegExp): RegExp {
@@ -97,7 +126,13 @@ export function scanText(text: string, detectors: readonly Detector[] = DETECTOR
       const start = span?.[0] ?? match.index
       const end = span?.[1] ?? match.index + match[0].length
 
-      found.push({ category: detector.category, value, start, end })
+      found.push({
+        category: detector.category,
+        value,
+        start,
+        end,
+        ...(detector.ruleName === undefined ? {} : { ruleName: detector.ruleName }),
+      })
     }
   }
   return dedupe(found)

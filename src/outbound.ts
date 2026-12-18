@@ -44,15 +44,23 @@
 
 import type { ContentBlock, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { scanText } from './detectors/index.ts'
+import type { Detector } from './detectors/index.ts'
 import type { HoneyEngine } from './honey-engine.ts'
 import type { HoneyCategory, HoneyEntry } from './types.ts'
 
 /** Value-free counters describing one sanitization pass. */
 export interface SanitizeReport {
-  /** Substitutions per category; never carries the matched text. */
-  hits: Partial<Record<HoneyCategory, number>>
+  /**
+   * Substitutions per category, plus per-rule counts keyed by custom rule name.
+   * Never carries the matched text.
+   */
+  hits: Partial<Record<HoneyCategory, number>> & { [ruleName: string]: number | undefined }
   /** Total substitutions. */
   total: number
+  /** Sum of the matched real-value lengths, for coverage accounting (P2). */
+  replacedLength?: number
+  /** Sum of the scanned text lengths, for coverage accounting (P2). */
+  scannedLength?: number
   /**
    * The fake values this pass emitted, deduped, in first-use order. These are
    * honey tokens, never real values; whether they may leave the process (the
@@ -78,11 +86,13 @@ export function createTextRewriter(
   engine: HoneyEngine,
   scopeKey: string | undefined,
   report: SanitizeReport,
+  detectors?: readonly Detector[],
 ): TextRewriter {
   const scope = engine.scope(scopeKey)
 
   return (text: string): string => {
     if (text.length === 0) return text
+    report.scannedLength = (report.scannedLength ?? 0) + text.length
 
     // Collect every replacement interval against the ORIGINAL text first:
     // pass 1 from the pattern detectors, pass 2 from manual marks (F11). Both
@@ -95,10 +105,11 @@ export function createTextRewriter(
       honey: string
       category: HoneyCategory
       entry: HoneyEntry
+      ruleName?: string
     }
     const intervals: Interval[] = []
 
-    const detections = scanText(text)
+    const detections = detectors === undefined ? scanText(text) : scanText(text, detectors)
     for (const detection of detections) {
       const entry = engine.honeyFor(scope, detection.value, detection.category)
       intervals.push({
@@ -107,6 +118,7 @@ export function createTextRewriter(
         honey: entry.honey,
         category: detection.category,
         entry,
+        ...(detection.ruleName === undefined ? {} : { ruleName: detection.ruleName }),
       })
     }
 
@@ -150,7 +162,11 @@ export function createTextRewriter(
       cursor = interval.end
       replaced += 1
       report.total += 1
+      report.replacedLength = (report.replacedLength ?? 0) + (interval.end - interval.start)
       report.hits[interval.category] = (report.hits[interval.category] ?? 0) + 1
+      if (interval.ruleName !== undefined) {
+        report.hits[interval.ruleName] = (report.hits[interval.ruleName] ?? 0) + 1
+      }
       if (report.honeys === undefined) report.honeys = []
       if (!report.honeys.includes(interval.honey)) report.honeys.push(interval.honey)
       interval.entry.count += 1
@@ -222,9 +238,10 @@ export function sanitizeMessages<M extends RequestMessage>(
   messages: readonly M[],
   engine: HoneyEngine,
   scopeKey: string | undefined,
+  detectors?: readonly Detector[],
 ): { messages: readonly M[]; report: SanitizeReport } {
-  const report: SanitizeReport = { hits: {}, total: 0 }
-  const rewrite = createTextRewriter(engine, scopeKey, report)
+  const report: SanitizeReport = { hits: {}, total: 0, replacedLength: 0, scannedLength: 0 }
+  const rewrite = createTextRewriter(engine, scopeKey, report, detectors)
 
   let changed = false
   const next = messages.map((message) => {
@@ -254,8 +271,9 @@ export function sanitizeBlocks<B extends ContentBlock>(
   blocks: readonly B[],
   engine: HoneyEngine,
   scopeKey: string | undefined,
+  detectors?: readonly Detector[],
 ): { blocks: readonly B[]; report: SanitizeReport } {
-  const report: SanitizeReport = { hits: {}, total: 0 }
-  const rewrite = createTextRewriter(engine, scopeKey, report)
+  const report: SanitizeReport = { hits: {}, total: 0, replacedLength: 0, scannedLength: 0 }
+  const rewrite = createTextRewriter(engine, scopeKey, report, detectors)
   return { blocks: rewriteContent(blocks, rewrite), report }
 }

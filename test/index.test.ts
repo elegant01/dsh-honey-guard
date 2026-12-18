@@ -123,7 +123,7 @@ describe('registration', () => {
     const { ctx, registeredTools } = createHarness()
     apply(ctx, {})
     const names = registeredTools.map((t) => t.name).sort()
-    expect(names).toEqual(['honey_log', 'honey_mark', 'honey_restore', 'honey_stats'])
+    expect(names).toEqual(['honey_feedback', 'honey_log', 'honey_mark', 'honey_query', 'honey_restore', 'honey_stats'])
   })
 
   it('does not register the honey tools when disabled', () => {

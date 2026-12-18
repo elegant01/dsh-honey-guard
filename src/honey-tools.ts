@@ -29,6 +29,11 @@ import type { HoneyEngine } from './honey-engine.ts'
 import type { CanaryTracker } from './canary.ts'
 import type { HoneyCategory } from './types.ts'
 import { createHoneyLogTool, type HoneyLogDeps } from './honey-log.ts'
+import { defaultSubLogPath } from './sub-log.ts'
+import { createHoneyQueryTool } from './honey-query.ts'
+import type { FeedbackStore, FeedbackType } from './feedback.ts'
+import type { CoverageStats } from './coverage.ts'
+import type { CanaryEventStore } from './canary-events.ts'
 
 /** Dependency surface the tools need from the plugin activation. */
 export interface HoneyToolsDeps extends HoneyLogDeps {
@@ -38,12 +43,23 @@ export interface HoneyToolsDeps extends HoneyLogDeps {
   scopeKeyFor: (agent: unknown) => string | undefined
   /** The canary tracker, only needed by `honey_stats`. */
   canaries?: CanaryTracker
+  /** P1: feedback sink for false-positive/negative reports. */
+  feedback?: FeedbackStore
+  /** P2: coverage counters, used to compute false-positive rates. */
+  coverage?: CoverageStats
+  /** P1: hit counts per detector, denominator for false-positive rates. */
+  sessionStats?: import('./session-stats.ts').SessionStats
+  /** P3: canary-event timeline sink. */
+  canaryEvents?: CanaryEventStore
+  /** P3: sessions currently isolated after a canary hit. */
+  isolatedSessions?: ReadonlySet<string>
 }
 
 /** Tool names registered with the tool registry. */
 export const HONEY_MARK_NAME = 'honey_mark'
 export const HONEY_RESTORE_NAME = 'honey_restore'
 export const HONEY_STATS_NAME = 'honey_stats'
+export const HONEY_FEEDBACK_NAME = 'honey_feedback'
 
 /**
  * The host registry only accepts type/oneOf/properties/required/additionalProperties/
@@ -261,6 +277,88 @@ export function createHoneyStatsTool(deps: HoneyToolsDeps): ToolDefinition {
   }
 }
 
+/** JSON Schema for `honey_feedback` arguments. */
+const FEEDBACK_ARGUMENTS_SCHEMA = {
+  type: 'object',
+  properties: {
+    type: { type: 'string', enum: ['false_positive', 'false_negative'] },
+    detector: { type: 'string' },
+    contextSummary: { type: 'string' },
+    sample: { type: 'string' },
+    confirm: { type: 'boolean' },
+  },
+  required: ['type'],
+  additionalProperties: false,
+} as const
+
+/** Canonical output of `honey_feedback`: a value-free acknowledgement. */
+const FEEDBACK_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    recorded: { type: 'boolean' },
+    requiresConfirmation: { type: 'boolean' },
+  },
+  required: ['recorded', 'requiresConfirmation'],
+} as const
+
+/**
+ * Build the `honey_feedback` tool (P1).
+ *
+ * False positives are recorded with only a detector name and a value-free
+ * context summary. False negatives may carry a real sample, but only after the
+ * caller passes `confirm: true`; otherwise the sample is withheld and the tool
+ * asks for confirmation instead of writing it. The sink itself also strips
+ * unconfirmed samples as a second line of defence.
+ */
+export function createHoneyFeedbackTool(deps: HoneyToolsDeps): ToolDefinition {
+  return {
+    name: HONEY_FEEDBACK_NAME,
+    host: 'independent',
+    description:
+      'Report a false positive (safe text was redacted) or a false negative ' +
+      '(a real secret slipped through). False positives record only the ' +
+      'detector name and a value-free context summary. False negatives may ' +
+      'include a real sample, but ONLY when confirm=true — otherwise the ' +
+      'sample is withheld and confirmation is requested. Returns whether the ' +
+      'feedback was recorded.',
+    parameters: FEEDBACK_ARGUMENTS_SCHEMA as unknown as Record<string, unknown>,
+    output: {
+      schema: FEEDBACK_OUTPUT_SCHEMA as never,
+      render: (_args, value) => {
+        const recorded = typeof value === 'object' && value !== null && 'recorded' in value
+          ? Boolean((value as { recorded: unknown }).recorded)
+          : false
+        return [{
+          type: 'text',
+          text: recorded ? 'Feedback recorded.' : 'Confirmation required before storing a real sample.',
+        }] as ContentBlock[]
+      },
+    },
+    async execute(args: unknown): Promise<{ recorded: boolean; requiresConfirmation: boolean }> {
+      const a = (args === undefined || args === null ? {} : args) as Record<string, unknown>
+      const type: FeedbackType = a.type === 'false_negative' ? 'false_negative' : 'false_positive'
+      const detector = typeof a.detector === 'string' && a.detector.length > 0 ? a.detector : undefined
+      // Cap the summary: it must never become a raw-value dump.
+      const rawSummary = typeof a.contextSummary === 'string' ? a.contextSummary : ''
+      const contextSummary = rawSummary.length > 0 ? rawSummary.slice(0, 280) : undefined
+      const confirmed = a.confirm === true
+      if (type === 'false_negative' && !confirmed && typeof a.sample === 'string' && a.sample.length > 0) {
+        return { recorded: false, requiresConfirmation: true }
+      }
+      const record = {
+        time: new Date().toISOString(),
+        type,
+        ...(detector === undefined ? {} : { detector }),
+        ...(contextSummary === undefined ? {} : { contextSummary }),
+        ...(typeof a.sample === 'string' && a.sample.length > 0 ? { sample: a.sample } : {}),
+        ...(type === 'false_negative' && confirmed ? { confirmed: true } : {}),
+      }
+      deps.feedback?.write(record)
+      return { recorded: true, requiresConfirmation: false }
+    },
+  }
+}
+
 /** Register the full tool group with the registry; returns the disposer. */
 export function registerHoneyTools(ctx: ToolsRegistry, deps: HoneyToolsDeps): () => void {
   const disposers = [
@@ -268,6 +366,11 @@ export function registerHoneyTools(ctx: ToolsRegistry, deps: HoneyToolsDeps): ()
     ctx.tools.register(createHoneyRestoreTool(deps)),
     ctx.tools.register(createHoneyStatsTool(deps)),
     ctx.tools.register(createHoneyLogTool(deps)),
+    ctx.tools.register(createHoneyFeedbackTool(deps)),
+    ctx.tools.register(createHoneyQueryTool({
+      subLogPath: deps.subLogPath ?? defaultSubLogPath(),
+      logFileEnabled: deps.logFileEnabled === true,
+    })),
   ]
   return () => {
     for (const dispose of disposers) dispose()

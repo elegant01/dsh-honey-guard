@@ -56,6 +56,11 @@ import { registerHoneyRoutes } from './web-log.ts'
 import { SessionStats } from './session-stats.ts'
 import type { HoneyCategory } from './types.ts'
 import type { RestorationEvent } from './honey-engine.ts'
+import { compileCustomDetectors, type CustomDetectorRule } from './custom-detectors.ts'
+import { DETECTORS as BUILTIN_DETECTORS, type Detector } from './detectors/index.ts'
+import { CoverageStats } from './coverage.ts'
+import { FeedbackStore } from './feedback.ts'
+import { CanaryEventStore } from './canary-events.ts'
 
 // F10: publish the restoration audit event on the cordis event bus so other
 // plugins, commands, or renderers can observe it without receiving secrets.
@@ -100,7 +105,17 @@ export interface Config {
    * transcript correlate the two, so this stays opt-in.
    */
   logHoneys?: boolean
+  /**
+   * User-supplied regex detectors. Each `{ name, pattern }` rule joins the
+   * built-in scan pipeline; invalid or unsafe patterns are skipped fail-open.
+   */
+  customDetectors?: CustomDetectorRule[]
+  /** Automatically isolate a session whose outbound text carried a foreign canary. */
+  autoIsolateOnCanary?: boolean
 }
+
+/** A zero-hit pass over at least this many characters is a blind-spot hint. */
+const BLIND_SPOT_MIN_CHARS = 2000
 
 const LOG_LEVELS = ['silent', 'info', 'debug'] as const
 
@@ -128,6 +143,13 @@ export const Config: z<Config> = z.object({
     .boolean()
     .default(false)
     .description('Also log the emitted honey tokens (fake values; enables log↔transcript correlation)'),
+  customDetectors: z
+    .any<CustomDetectorRule[]>()
+    .description('User-supplied regex detectors: [{ name, pattern }]'),
+  autoIsolateOnCanary: z
+    .boolean()
+    .default(false)
+    .description('Automatically isolate a session on a foreign-canary hit'),
 }) as unknown as z<Config>
 
 /** A settings value that resolves lazily; DSH config fields may be volatile. */
@@ -177,6 +199,12 @@ export interface GuardHandle {
   readonly createTextRestorer: typeof createTextRestorer
   /** The Canary Trap tracker backing the leak alarm. */
   readonly canaries: CanaryTracker
+  /**
+   * Report an outbound surface that bypassed a known mount point. Callers that
+   * discover a secret reached the wire through an unhooked path use this to
+   * record a value-safe blind-spot event; no message text is accepted.
+   */
+  readonly recordUnscanned: (surface: string, reason?: string) => void
 }
 
 // Re-export the restore surface so `import { restoreText } from 'dsh-honey-guard'`
@@ -199,6 +227,23 @@ export function apply(ctx: Context, rawConfig: Config): void {
     },
   })
   const canaries = new CanaryTracker()
+  const coverage = new CoverageStats()
+  const feedback = new FeedbackStore()
+  const canaryEvents = new CanaryEventStore()
+  const autoIsolate = config.autoIsolateOnCanary === true
+  /** Sessions marked isolated after a canary hit, used to force extra scans. */
+  const isolatedSessions = new Set<string>()
+  /** Canary registration time per scope, for alert context. */
+  const canaryRegisteredAt = new Map<string, string>()
+
+  // P0: compile user-supplied detectors once at activation. Every failure is
+  // fail-open: warn and skip, never block the outbound message.
+  const customDetectors = compileCustomDetectors(config.customDetectors, (message) => {
+    ctx.logger.warn(`[honey-guard] ${message}`)
+  })
+  /** The full scan pipeline: built-ins first, then additive custom rules. */
+  const detectors: readonly Detector[] = [...BUILTIN_DETECTORS, ...customDetectors]
+
   const subLog =
     config.logFile === true
       ? createSubLog({
@@ -250,7 +295,20 @@ export function apply(ctx: Context, rawConfig: Config): void {
     if (logLevel === 'debug') ctx.logger.debug(message)
   }
   const reportSubstitutions = (surface: string, report: SanitizeReport, scopeKey: string | undefined): void => {
-    if (report.total === 0) return
+    // P2: account for every scanned pass, even a zero-hit one. A large pass with
+    // no hits is exactly the blind-spot signal the panel warns about.
+    coverage.add(scopeKey, report.scannedLength ?? 0, report.replacedLength ?? 0)
+    const scanned = report.scannedLength ?? 0
+    if (report.total === 0) {
+      if (scanned >= BLIND_SPOT_MIN_CHARS) {
+        coverage.addUnscanned(surface, 'zero_hits_large_pass')
+        info(
+          `[honey-guard] ${surface}: scanned ${scanned} char(s) with zero hits — ` +
+            `please confirm no uncovered sensitive formats are present`,
+        )
+      }
+      return
+    }
     stats.addSubstitutions(scopeKey, report.total)
     info(`[honey-guard] ${surface}: ${report.total} secret(s) replaced [${formatHits(report.hits)}]`)
     // Honey tokens leave the process only under the explicit logHoneys opt-in;
@@ -258,26 +316,62 @@ export function apply(ctx: Context, rawConfig: Config): void {
     const honeys = config.logHoneys === true && report.honeys !== undefined && report.honeys.length > 0
       ? { honeys: report.honeys }
       : {}
-    subLog?.write({ time: new Date().toISOString(), surface, total: report.total, hits: report.hits, ...honeys })
+    subLog?.write({
+      time: new Date().toISOString(),
+      surface,
+      total: report.total,
+      hits: report.hits,
+      scanned: scanned > 0 ? scanned : undefined,
+      ...honeys,
+    })
   }
   const warnCanary = (surface: string, hits: CanaryHit[], scopeKey: string | undefined): void => {
     if (hits.length > 0) stats.addCanaryHits(scopeKey, hits.length)
     for (const hit of hits) {
-      // The canary itself is harmless by construction — it is a fake AWS key
-      // that no live mapping ever produces — so logging it leaks nothing real.
+      const now = new Date().toISOString()
+      const registeredAt = canaryRegisteredAt.get(hit.sourceScope)
+      const target = hit.currentScope
+      // P3: the alert carries full trace context — source/target session, the
+      // canary's registration time, and the canary fragment itself (the token
+      // is harmless by construction; no surrounding text is ever included).
+      const context =
+        `source=${hit.sourceScope}` +
+        `, target=${target ?? 'unscoped pass'}` +
+        `, registered=${registeredAt ?? 'unknown'}`
       ctx.logger.warn(
-        `[honey-guard] ${surface}: foreign canary ${hit.canary} (registered in ${hit.sourceScope}) ` +
-          `appeared in ${hit.currentScope === undefined ? 'an unscoped pass' : hit.currentScope}`,
+        `[honey-guard] ${surface}: foreign canary ${hit.canary} (${context})`,
       )
       subLog?.write({
-        time: new Date().toISOString(),
+        time: now,
         surface,
         canary: hit.canary,
         sourceScope: hit.sourceScope,
         currentScope: hit.currentScope,
       })
+      // P3: durable cross-session timeline, value-safe (canary is a fake key).
+      canaryEvents.write({
+        time: now,
+        canary: hit.canary,
+        sourceScope: hit.sourceScope,
+        ...(target === undefined ? {} : { currentScope: target }),
+        ...(sessionIdFromScope(target) === undefined ? {} : { sessionId: sessionIdFromScope(target) }),
+      })
+      // P3: optional auto-isolation — mark the observing session so every later
+      // outbound pass is scanned one extra time, and highlight it on the panel.
+      if (autoIsolate && target !== undefined) {
+        isolatedSessions.add(target)
+        info(`[honey-guard] session ${target} isolated after foreign-canary hit`)
+      }
     }
   }
+
+  /** Extract the session id from a `session:<id>` scope, if present. */
+  const sessionIdFromScope = (scope: string | undefined): string | undefined =>
+    scope !== undefined && scope.startsWith('session:') ? scope.slice('session:'.length) : undefined
+
+  /** Whether a scope is currently isolated (extra-scan mode). */
+  const isIsolated = (scopeKey: string | undefined): boolean =>
+    scopeKey !== undefined && isolatedSessions.has(scopeKey)
 
   // --- Outbound: user input and tool results, at admission ------------------
 
@@ -293,7 +387,11 @@ export function apply(ctx: Context, rawConfig: Config): void {
     // canary that bled into the transcript on a previous turn before the
     // guard was watching. An unscoped call (no agent handle) has no canary of
     // its own, so only foreign ones are scanned for.
-    if (scopeKey !== undefined) canaries.register(scopeKey)
+    if (scopeKey !== undefined) {
+      const wasRegistered = canaries.canaryFor(scopeKey) !== undefined
+      canaries.register(scopeKey)
+      if (!wasRegistered) canaryRegisteredAt.set(scopeKey, new Date().toISOString())
+    }
     const claimed = decision.messages
     for (const message of claimed) {
       const content = (message as { content?: readonly ContentBlock[] }).content
@@ -303,7 +401,17 @@ export function apply(ctx: Context, rawConfig: Config): void {
       }
     }
 
-    const { messages, report } = sanitizeMessages(claimed, engine, scopeKey)
+    let { messages, report } = sanitizeMessages(claimed, engine, scopeKey, detectors)
+    // P3: an isolated session gets one mandatory extra scan pass. The engine is
+    // deterministic, so this finds anything a marked value revealed mid-pass.
+    if (isIsolated(scopeKey)) {
+      const extra = sanitizeMessages(messages, engine, scopeKey, detectors)
+      messages = extra.messages
+      extra.report.scannedLength = (extra.report.scannedLength ?? 0) + (report.scannedLength ?? 0)
+      extra.report.replacedLength = (extra.report.replacedLength ?? 0) + (report.replacedLength ?? 0)
+      extra.report.total += report.total
+      report = extra.report
+    }
     reportSubstitutions('pre-step', report, scopeKey)
     if (messages === claimed) return decision
     // `PreStepDecision.messages` is a mutable `UserMessage[]`, and the loop
@@ -334,7 +442,15 @@ export function apply(ctx: Context, rawConfig: Config): void {
       if (block.type === 'text' || block.type === 'reasoning') warnCanary(`tool ${String(exec.name)}`, canaries.scan(block.text, scopeKey), scopeKey)
     }
 
-    const { blocks, report } = sanitizeBlocks(source, engine, scopeKey)
+    let { blocks, report } = sanitizeBlocks(source, engine, scopeKey, detectors)
+    if (isIsolated(scopeKey)) {
+      const extra = sanitizeBlocks(blocks, engine, scopeKey, detectors)
+      blocks = extra.blocks
+      extra.report.scannedLength = (extra.report.scannedLength ?? 0) + (report.scannedLength ?? 0)
+      extra.report.replacedLength = (extra.report.replacedLength ?? 0) + (report.replacedLength ?? 0)
+      extra.report.total += report.total
+      report = extra.report
+    }
     reportSubstitutions(`tool ${String(exec.name)}`, report, scopeKey)
     if (blocks === source) return decision
     // Built explicitly rather than spread: `PostToolDecision` is a union whose
@@ -381,6 +497,11 @@ export function apply(ctx: Context, rawConfig: Config): void {
           canaries,
           subLogPath: subLog?.path ?? defaultSubLogPath(),
           logFileEnabled: subLog !== undefined,
+          feedback,
+          coverage,
+          sessionStats: stats,
+          canaryEvents,
+          isolatedSessions,
         }),
       'honey-guard:tools',
     )
@@ -399,6 +520,10 @@ export function apply(ctx: Context, rawConfig: Config): void {
     engine,
     stats,
     canaries,
+    coverage,
+    feedback,
+    canaryEvents,
+    isolatedSessions,
   })
 
   // --- Explicit restore surface -------------------------------------------
@@ -415,6 +540,10 @@ export function apply(ctx: Context, rawConfig: Config): void {
     restoreMessages,
     createTextRestorer,
     canaries,
+    recordUnscanned: (surface: string, reason = 'unknown_surface'): void => {
+      coverage.addUnscanned(surface, reason)
+      info(`[honey-guard] unscanned outbound surface ${surface} (${reason})`)
+    },
   })
 
   info(`[honey-guard] loaded (enabled=${enabled}, logLevel=${logLevel})`)

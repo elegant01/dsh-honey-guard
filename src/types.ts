@@ -16,6 +16,18 @@ export type HoneyCategory =
   | 'bearer'
   | 'pem'
   | 'custom'
+  /** GCP service account JSON (matched on the `"type": "service_account"` marker). */
+  | 'gcp_service_account'
+  /** Azure Storage connection string (`DefaultEndpointsProtocol=`). */
+  | 'azure_connection'
+  /** Slack bot / user token (`xoxb-` / `xoxp-`). */
+  | 'slack_token'
+  /** Stripe live secret / restricted key (`sk_live_` / `rk_live_`). */
+  | 'stripe_key'
+  /** npm automation token (`npm_`). */
+  | 'npm_token'
+  /** JSON Web Token (three base64url segments). */
+  | 'jwt'
 
 /**
  * One accepted span of real secret text inside a larger string.
@@ -29,6 +41,8 @@ export interface Detection {
   value: string
   start: number
   end: number
+  /** Name of the custom rule that matched, when applicable. */
+  ruleName?: string
 }
 
 /** A single real↔honey pairing. Lives in memory for the session's lifetime. */

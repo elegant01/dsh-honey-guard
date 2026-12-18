@@ -2,7 +2,7 @@
   "name": "dsh-honey-guard",
   "displayName": "DSH Honey Guard",
   "description": "Zero-Leak Honey-Token Guard for DeepSeek Harness — 出站把本地密钥替换为结构合法的蜜罐假值,还原走显式工具,日志与统计全程值安全。",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "elegant01",
   "keywords": [
     "dsh-plugin",
@@ -20,6 +20,7 @@
   },
   "main": "lib/index.mjs",
   "types": "lib/index.d.mts",
+  "icon": "./assets/icon.svg",
   "exports": {
     ".": {
       "types": "./lib/index.d.mts",
@@ -28,10 +29,12 @@
     "./client": {
       "default": "./lib/client/index.js"
     },
+    "./icon": "./assets/icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
+    "assets",
     "lib",
     "cordis.patch.yml",
     "README.md",

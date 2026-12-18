@@ -28,6 +28,11 @@ export interface SubLogRecord {
   /** Per-category counts; absent on canary records. */
   hits?: Partial<Record<string, number>>
   /**
+   * Total characters scanned in this pass, for the coverage panel (P2).
+   * Absent on older records — every reader tolerates its absence.
+   */
+  scanned?: number
+  /**
    * The fake values the pass emitted, present only when the operator opted in
    * with `logHoneys`. Honey tokens are fake by construction — but they make
    * log↔transcript correlation possible, which is exactly why the default

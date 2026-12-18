@@ -278,7 +278,9 @@ describe('registerHoneyTools', () => {
       engine: new HoneyEngine(),
       scopeKeyFor: () => undefined,
     })
-    expect(registered.map((t) => t.name).sort()).toEqual(['honey_log', 'honey_mark', 'honey_restore', 'honey_stats'])
+    expect(registered.map((t) => t.name).sort()).toEqual([
+      'honey_feedback', 'honey_log', 'honey_mark', 'honey_query', 'honey_restore', 'honey_stats',
+    ])
 
     dispose()
     expect(registered).toHaveLength(0)

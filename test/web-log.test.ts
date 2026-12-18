@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
+  HONEY_CANARY_EVENTS_ROUTE,
   HONEY_LOG_ROUTE,
   HONEY_MARK_ROUTE,
   HONEY_SESSION_ROUTE,
+  HONEY_STATS_ROUTE,
   honeyAuthRule,
   registerHoneyRoutes,
   type HoneyRouteDeps,
@@ -92,9 +94,11 @@ afterAll(() => {
 })
 
 describe('route registration', () => {
-  it('registers three exact routes carrying the shared auth rule', () => {
+  it('registers all five exact routes carrying the shared auth rule', () => {
     const { routes } = createHarness()
-    expect(routes.map((r) => r.path).sort()).toEqual([HONEY_LOG_ROUTE, HONEY_MARK_ROUTE, HONEY_SESSION_ROUTE].sort())
+    expect(routes.map((r) => r.path).sort()).toEqual(
+      [HONEY_LOG_ROUTE, HONEY_MARK_ROUTE, HONEY_SESSION_ROUTE, HONEY_STATS_ROUTE, HONEY_CANARY_EVENTS_ROUTE].sort(),
+    )
     for (const r of routes) {
       expect(r.kind).toBe('exact')
       expect(r.auth).toBe(honeyAuthRule)
